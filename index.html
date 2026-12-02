@@ -357,7 +357,7 @@ a.ulk{font-size:12px;font-weight:700;color:var(--ink);text-decoration:underline;
 <div id="psheet" class="pst" hidden><div class="sh"><h3 id="shT"></h3><button class="btn btn-ghost sm" data-act="closeSheet">閉じる</button></div><div class="sb" id="shB"></div></div>
 <script>
 "use strict";
-const APP_VER = "1.7.0";
+const APP_VER = "1.8.0";
 const $ = s => document.querySelector(s);
 const DB_NAME = "seller_app";
 const ST_LABEL = {stock:"仕入れ済み", listed:"出品中", deal:"取引中", sold:"売却済み", cand:"候補"};
@@ -518,6 +518,37 @@ function calc(it, set){
   const profit = price - cost - ship - pack - fee - other;
   const margin = price ? Math.round(profit / price * 1000) / 10 : null;
   return {price, rate, fee, cost, ship, pack, other, profit, margin, costTotal: cost + ship + pack + fee + other};
+}
+/* v1.8.0 販路別テキスト（表示・計算のみ。結果は保存しない）。対象はメルカリ／Yahoo!フリマ／ラクマの3販路（ヤフオクは対象外） */
+const TITLE_LIMITS = {m:40, y:65, r:65};   // 2026-12-02 確認：メルカリ40字（公式ガイド）／Yahoo!フリマ・ラクマ65字（各公式の上限拡張告知）
+const CHT_KEYS = ["m", "y", "r"];
+const CHT_SEP = /[\s／、]/;
+function cutTitle(s, limit){
+  const cs = [...s];
+  if (cs.length <= limit) return s;
+  let c = cs.slice(0, limit);
+  // 切った末尾10文字以内に区切り（空白・／・、）があれば、その区切りの手前で切る
+  for (let i = c.length - 1; i >= Math.max(0, c.length - 10); i--) if (CHT_SEP.test(c[i])){ c = c.slice(0, i); break; }
+  while (c.length && CHT_SEP.test(c[c.length - 1])) c.pop();
+  return c.join("");
+}
+function channelTexts(src, set){
+  src = src || {}; set = set || S.settings;
+  const title = String(src.listTitle ?? ""), desc = String(src.listDesc ?? "");   // 説明文は一切加工しない
+  const tags = (Array.isArray(src.tags) ? src.tags : String(src.tags ?? "").split(/[\s,、]+/)).map(t => String(t).trim()).filter(Boolean);
+  const tagsText = tags.map(t => /^[#＃]/.test(t) ? t : "#" + t).join(" ");
+  const price = num(src.price), pack = hasVal(src.pack) ? num(src.pack) : num(set.pack);
+  const out = {};
+  for (const k of CHT_KEYS){
+    const c = set.ch[k] || {}, feeRate = num(c.fee), ship = num(c.ship), limit = TITLE_LIMITS[k];
+    const titleLen = [...title].length, titleUsed = cutTitle(title, limit);
+    const fee = price > 0 ? feeOf(price, feeRate) : null;
+    const takeHome = fee === null ? null : price - fee - ship - pack;
+    const profitRef = takeHome !== null && hasVal(src.cost) ? takeHome - num(src.cost) - num(src.other) : null;
+    const text = ["【タイトル】\n" + titleUsed, desc !== "" ? "【説明文】\n" + desc : "", tagsText !== "" ? "【タグ】\n" + tagsText : ""].filter(x => x !== "").join("\n\n");
+    out[k] = {name: c.name || k, title, titleLen, titleLimit: limit, over: titleLen > limit, titleUsed, desc, tagsText, text, feeRate, fee, ship, pack, takeHome, profitRef};
+  }
+  return out;
 }
 /* v1.2.0 §4 束ね（SSS と同じ表現）：メンバー単巻は inSet＝親の id。親は setk:"セット"・autoBundle:1（まとめ売りは mixed:1）。
    メンバーは一覧から隠し、集計からも外す（親の金額だけを数える）。親が存在しない inSet（孤児）は隠さない */
@@ -1477,7 +1508,11 @@ function openEditor(id, preset){
       <div class="muted" style="margin-bottom:8px">${isListedSt ? "ステータスが出品中以降なので「出品済み」です（出品・売却の正式な記録はステータス）。" : "「出品済み」にして保存すると、ステータスを出品中にし、出品日が空なら今日を入れます。"}</div>
       <div class="f"><label>出品タイトル</label><input name="listTitle" autocomplete="off" value="${esc(d.listTitle ?? "")}"></div>
       <div class="f"><label>説明文</label><textarea name="listDesc" rows="4">${esc(d.listDesc ?? "")}</textarea></div>
-      <div class="f"><label>タグ（空白区切り）</label><input name="tags" autocomplete="off" value="${esc(tagsV)}"></div></div>
+      <div class="f"><label>タグ（空白区切り）</label><input name="tags" autocomplete="off" value="${esc(tagsV)}"></div>
+      <div class="sec" style="margin-top:6px">販路別テキスト</div>
+      <div class="muted" style="margin-bottom:6px">今の入力内容から、メルカリ／Yahoo!フリマ／ラクマ用のテキストを作ります（保存はされません）。</div>
+      <button type="button" class="btn wide" data-act="chtMake">販路別テキストを作成</button>
+      <div id="chtBox"></div></div>
   </div>
   <div class="foot"><button class="btn dan" data-act="edDelete" ${isNew ? "disabled" : ""}>削除する</button><button class="btn pri" data-act="edSave">保存する</button></div>`;
   sh.hidden = false; sh.scrollTop = 0;
@@ -1485,6 +1520,22 @@ function openEditor(id, preset){
   edRecalc(); if (phv) fillImgs();
 }
 function edVal(name){ const el = document.querySelector(`#edForm [name="${name}"]`); return el ? el.value : ""; }
+// v1.8.0 販路別テキスト：現在のフォーム入力値から作る。結果は CHT（画面上の一時値）にだけ置き、保存しない
+let CHT = null;
+function chtMake(){
+  const box = document.getElementById("chtBox"); if (!box) return;
+  CHT = channelTexts({listTitle: edVal("listTitle"), listDesc: edVal("listDesc"), tags: edVal("tags"), price: edVal("soldPrice"), cost: edVal("cost"), other: edVal("other"), pack: edVal("pack")});
+  const noTitle = !hasVal(edVal("listTitle"));
+  box.innerHTML = (noTitle ? `<div class="warn" id="chtNoTitle" style="margin:6px 0">出品タイトルが未入力です（タイトルなしで作りました）</div>` : "") + CHT_KEYS.map(k => { const r = CHT[k];
+    return `<div class="tpl" data-cht="${k}" style="margin-top:8px"><div class="tb" data-act="chtCopy" data-k="${k}">
+      <div class="tt">${esc(r.name)}</div>
+      <div class="muted" data-k="len">タイトル ${r.titleLen}/${r.titleLimit}字</div>
+      ${r.over ? `<div class="warn" data-k="over" style="word-break:break-word">${r.titleLen - r.titleLimit}字オーバー → 切り詰め後: ${esc(r.titleUsed)}</div>` : ""}
+      <div data-k="take">${r.takeHome === null ? "価格未入力のため手残りは出せません" : `手残り ${yen(r.takeHome)}<span class="muted">（手数料${r.feeRate}% ${yen(r.fee)}・送料${yen(r.ship)}・梱包${yen(r.pack)}）</span>`}</div>
+      ${r.profitRef === null ? "" : `<div data-k="ref">原価を引いた参考利益 ${yen(r.profitRef)}</div>`}
+      <div class="pv" data-k="text" style="margin-top:6px">${esc(r.text)}</div></div>
+      <div class="side"><button type="button" class="btn sm pri" data-act="chtCopy" data-k="${k}">コピー</button></div></div>`; }).join("");
+}
 // v1.7.0 §6 種類に応じたチップ。選択中でもその種類に無いチップは出さない（＝保存時に外れる）
 function condChipsHTML(g, on){ const set = COND_SETS[g] || COND_CHIPS, sel = Array.isArray(on) ? on : [];
   return set.map(c => `<button type="button" class="chip ${sel.includes(c) ? "on" : ""}" data-act="cchip" data-c="${esc(c)}">${esc(c)}</button>`).join(""); }
@@ -2441,6 +2492,8 @@ document.addEventListener("click", async (e) => {
     case "toolSw": UI.tool = ["calc","draft"].includes(el.dataset.v) ? el.dataset.v : "tpl"; render(); break;
     case "tChip": UI.tcat = el.dataset.v; render(); break;
     case "tplCopy": tplUse(el.dataset.id); break;
+    case "chtMake": chtMake(); break;
+    case "chtCopy": if (CHT && CHT[el.dataset.k]) copyText(CHT[el.dataset.k].text); break;
     case "fillGo": fillGo(); break;
     case "tplPin": tplPin(el.dataset.id); break;
     case "tplEdit": tplOpen(el.dataset.id); break;
@@ -2517,7 +2570,9 @@ window.__seller = {get S(){ return S; }, ready, calc, monthAgg, parseBackup, bui
   // v1.5.0 確認用（ドライブ同期）
   mergeDriveData, jcanon, driveNorm, driveSync, driveClick, gsiInit, DRIVE, GSI_CLIENT_ID, DRIVE_SCOPE,
   // v1.7.0 確認用
-  genreOf, genreOfCat, COND_SETS, TCG_FORMS, draftOf, draftRows, draftAdvance, missingOf, safeUrl, urlRaw, urlLinks, openbdGet, isOpenbdTarget, priceOf, gridPrice, edSave, OPENBD};
+  genreOf, genreOfCat, COND_SETS, TCG_FORMS, draftOf, draftRows, draftAdvance, missingOf, safeUrl, urlRaw, urlLinks, openbdGet, isOpenbdTarget, priceOf, gridPrice, edSave, OPENBD,
+  // v1.8.0 確認用（販路別テキスト）
+  channelTexts, TITLE_LIMITS, cutTitle, get CHT(){ return CHT; }};
 gsiLoad();   // v1.5.0 GIS の読み込み（失敗しても他の機能には影響しない）
 </script>
 </body>
